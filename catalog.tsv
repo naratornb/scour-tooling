@@ -1,0 +1,69 @@
+# Scour residue catalog. Tab-separated. Lines starting with # are comments.
+# id	tool	path_glob	kind	risk	gate	brief	added
+# kind: trash (move to quarantine) | info (list only, never acted on). Rows whose path_glob starts with provider: are expanded by code (may yield cmd items).
+# risk: none (rebuilt automatically) | low (re-download or minor state) | medium (some history, state or logins lost) | high (your work, transcripts, credentials)
+# gate: - | app:<AppName> (blocked while /Applications/<AppName>.app runs) | job-done | not-current-session | fda | docker
+claude-code.jobs-tmp	Claude Code	provider:claude-jobs-tmp	trash	medium	job-done	Scratch tmp of a finished background job (repo copies, build output)	2026-12-03 baseline
+claude-code.plugins-marketplaces	Claude Code	~/.claude/plugins/marketplaces	trash	none	-	Cloned plugin marketplace repos; re-fetched on next plugin update	2026-12-03 baseline
+claude-code.plugins-cache	Claude Code	~/.claude/plugins/cache	trash	low	-	Installed plugin copies; reinstalled from installed_plugins.json on next start	2026-12-03 baseline
+claude-code.downloads	Claude Code	~/.claude/downloads	trash	none	-	Old CLI version downloads	2026-12-03 baseline
+claude-code.file-history	Claude Code	~/.claude/file-history	trash	medium	-	File snapshots used by rewind in past sessions	2026-12-03 baseline
+claude-code.shell-snapshots	Claude Code	~/.claude/shell-snapshots	trash	none	-	Shell environment snapshots from past sessions	2026-12-03 baseline
+claude-code.paste-cache	Claude Code	~/.claude/paste-cache	trash	none	-	Cached pasted content from past sessions	2026-12-03 baseline
+claude-code.telemetry	Claude Code	~/.claude/telemetry	trash	none	-	Telemetry spool	2026-12-03 baseline
+claude-code.cache	Claude Code	~/.claude/cache	trash	none	-	Runtime cache	2026-12-03 baseline
+claude-code.session-env	Claude Code	~/.claude/session-env	trash	none	-	Per-session environment files	2026-12-03 baseline
+claude-code.debug	Claude Code	~/.claude/debug	trash	none	-	Debug logs	2026-12-03 baseline
+claude-code.config-backups	Claude Code	~/.claude.json.backup*	trash	low	-	Old backups of the main config file	2026-12-03 baseline
+claude-code.cli-cache	Claude Code	~/Library/Caches/claude-cli-nodejs	trash	none	-	CLI cache	2026-12-03 baseline
+claude-code.scratchpads	Claude Code	/private/tmp/claude-*/*/*	trash	none	not-current-session	Session scratchpad dirs (temporary scripts and outputs)	2026-12-03 baseline
+claude-code.old-transcripts	Claude Code	provider:claude-old-transcripts	info	high	-	Session transcripts older than 90 days; deleting loses resume history. memory/ is never touched. Prune by hand if wanted	2026-12-03 baseline
+claude-desktop.cache	Claude desktop	~/Library/Application Support/Claude/Cache	trash	none	app:Claude	Electron HTTP cache	2026-12-03 baseline
+claude-desktop.code-cache	Claude desktop	~/Library/Application Support/Claude/Code Cache	trash	none	app:Claude	Electron compiled-JS cache	2026-12-03 baseline
+claude-desktop.gpu-cache	Claude desktop	~/Library/Application Support/Claude/GPUCache	trash	none	app:Claude	GPU shader cache	2026-12-03 baseline
+claude-desktop.dawn-cache	Claude desktop	~/Library/Application Support/Claude/Dawn*Cache	trash	none	app:Claude	WebGPU shader cache	2026-12-03 baseline
+claude-desktop.graphite-cache	Claude desktop	~/Library/Application Support/Claude/GraphiteDawnCache	trash	none	app:Claude	Graphics cache	2026-12-03 baseline
+claude-desktop.shared-dictionary	Claude desktop	~/Library/Application Support/Claude/Shared Dictionary	trash	none	app:Claude	Compression dictionary cache	2026-12-03 baseline
+claude-desktop.vm-bundle	Claude desktop	~/Library/Application Support/Claude/vm_bundles/claudevm.bundle	trash	low	app:Claude	Agent-mode VM disk image. Re-downloaded (about 12 GB) next time agent mode starts; VM-internal state is lost	2026-12-03 baseline
+claude-desktop.vm-parse-cache	Claude desktop	~/Library/Application Support/Claude/claude-code-vm/session-parse-cache.sqlite	trash	low	app:Claude	Parsed-session cache for the Code tab; rebuilt	2026-12-03 baseline
+claude-desktop.logs	Claude desktop	~/Library/Logs/Claude	trash	none	-	App logs	2026-12-03 baseline
+claude-desktop.updater-cache	Claude desktop	~/Library/Caches/com.anthropic.claudefordesktop*	trash	none	-	Updater cache	2026-12-03 baseline
+claude-desktop.agent-sessions	Claude desktop	~/Library/Application Support/Claude/local-agent-mode-sessions	info	high	-	Agent-mode session workspaces and outputs. Review inside the app before removing anything	2026-12-03 baseline
+codex.sparkle-updates	Codex	~/Library/Caches/com.openai.codex	trash	none	-	Downloaded app updates already applied	2026-12-03 baseline
+codex.app-cache	Codex	~/Library/Caches/Codex	trash	none	-	App cache	2026-12-03 baseline
+codex.cli-cache	Codex	~/.codex/cache	trash	none	-	CLI cache	2026-12-03 baseline
+codex.logs-db	Codex	~/.codex/logs_*.sqlite	trash	none	app:Codex	Log database	2026-12-03 baseline
+codex.logs	Codex	~/Library/Logs/com.openai.codex	trash	none	-	App logs	2026-12-03 baseline
+codex.crx-cache	Codex	~/Library/Application Support/Codex/component_crx_cache	trash	none	app:Codex	Chromium component cache	2026-12-03 baseline
+codex.wasm-tts	Codex	~/Library/Application Support/Codex/WasmTts	trash	none	app:Codex	Text-to-speech component cache	2026-12-03 baseline
+codex.widevine	Codex	~/Library/Application Support/Codex/Widevine*	trash	none	app:Codex	DRM component cache	2026-12-03 baseline
+codex.crl	Codex	~/Library/Application Support/Codex/CRL*	trash	none	app:Codex	Certificate revocation cache	2026-12-03 baseline
+codex.sessions	Codex	~/.codex/sessions	info	high	-	Session transcripts; deleting loses history and resume	2026-12-03 baseline
+codex.thread-history	Codex	~/.codex/thread_history*.sqlite	info	high	-	Thread history database	2026-12-03 baseline
+antigravity.logs	Antigravity	~/Library/Application Support/Antigravity/logs	trash	none	app:Antigravity	IDE logs	2026-12-03 baseline
+antigravity.crashpad	Antigravity	~/Library/Application Support/Antigravity/Crashpad	trash	none	-	Crash dumps	2026-12-03 baseline
+antigravity.cache	Antigravity	~/Library/Application Support/Antigravity/Cache*	trash	none	app:Antigravity	Electron caches	2026-12-03 baseline
+antigravity.backup	Antigravity	~/.gemini/antigravity-backup	trash	medium	app:Antigravity	Backup copy of agent state made by the IDE	2026-12-03 baseline
+antigravity.browser-profile	Antigravity	~/.gemini/antigravity-browser-profile	trash	low	app:Antigravity	Agent browser profile; removing logs the agent browser out of sites	2026-12-03 baseline
+antigravity.conversations	Antigravity	~/.gemini/antigravity	info	high	-	Agent conversations and brain data	2026-12-03 baseline
+antigravity.ide-state	Antigravity	~/.gemini/antigravity-ide	info	high	-	IDE agent state	2026-12-03 baseline
+orca.logs	Orca	~/Library/Application Support/orca/logs	trash	none	app:Orca	App logs	2026-12-03 baseline
+orca.cache	Orca	~/Library/Application Support/orca/Cache	trash	none	app:Orca	Electron HTTP cache	2026-12-03 baseline
+orca.gpu-cache	Orca	~/Library/Application Support/orca/GPUCache	trash	none	app:Orca	GPU shader cache	2026-12-03 baseline
+orca.dawn-cache	Orca	~/Library/Application Support/orca/Dawn*	trash	none	app:Orca	WebGPU shader cache	2026-12-03 baseline
+orca.terminal-history	Orca	~/Library/Application Support/orca/terminal-history	trash	medium	app:Orca	Terminal scrollback of past agent terminals	2026-12-03 baseline
+orca.worktrees	Orca	provider:orca-worktrees	info	high	-	Git worktrees Orca manages; may hold uncommitted work. Remove through Orca or git worktree remove, never rm	2026-12-03 baseline
+warp.autoupdate	Warp	~/Library/Application Support/dev.warp.Warp-Stable/autoupdate	trash	none	app:Warp	Staged app update already applied	2026-12-03 baseline
+warp.group-container	Warp	~/Library/Group Containers/2BBY89MBSN.dev.warp	info	high	fda	Warp data store (AI blocks, history). Needs Full Disk Access to measure; manage inside Warp	2026-12-03 baseline
+shared.npx-cache	Shared caches	~/.npm/_npx	trash	none	-	npx package cache, mostly MCP servers; re-downloaded on next use	2026-12-03 baseline
+shared.npm-cache	Shared caches	~/.npm/_cacache	trash	none	-	npm download cache	2026-12-03 baseline
+shared.uv-cache	Shared caches	~/.cache/uv	trash	none	-	uv/uvx package cache (Python MCP servers); re-downloaded on next use	2026-12-03 baseline
+shared.torch-cache	Shared caches	~/.cache/torch	trash	none	-	Torch hub cache	2026-12-03 baseline
+shared.copilot-cache	Shared caches	~/Library/Caches/copilot	trash	none	-	GitHub Copilot package cache	2026-12-03 baseline
+shared.vscode-vsix	Shared caches	~/Library/Application Support/Code/CachedExtensionVSIXs	trash	none	-	VS Code cached extension installers	2026-12-03 baseline
+shared.kiro-orphan	Shared caches	~/.kiro	trash	low	-	Leftover state from Kiro; remove only if you no longer use Kiro	2026-12-03 baseline
+shared.opencode-orphan	Shared caches	~/.config/opencode	trash	low	-	Leftover config from OpenCode; remove only if you no longer use OpenCode	2026-12-03 baseline
+models.ollama	Local models	provider:ollama-models	cmd	low	-	Ollama model; removed with ollama rm, re-pulled on demand. Not restorable	2026-12-03 baseline
+models.lmstudio	Local models	~/.lmstudio/models/*/*	trash	low	-	LM Studio model; large re-download	2026-12-03 baseline
+models.huggingface	Local models	~/.cache/huggingface/hub/models--*	trash	low	-	Hugging Face model cache entry; re-downloaded on demand	2026-12-03 baseline
+other.docker	Other (not AI)	provider:docker	cmd	low	docker	Docker unused images, containers, networks and build cache via docker system prune. Not restorable	2026-12-03 baseline

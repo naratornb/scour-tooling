@@ -1,0 +1,1012 @@
+#!/usr/bin/env python3
+"""Scour: auditable, restorable cleaner for AI-agent residues on macOS.
+
+Standard library only. Python 3.9+. No AI needed to run; `scour refresh`
+can optionally ask a local Ollama model to classify new folders.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fnmatch
+import glob
+import html
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+from typing import Dict, List, Optional, Tuple
+
+RETENTION_DAYS = 14
+DISCOVERY_MIN_KB = 200 * 1024
+REFRESH_MIN_KB = 50 * 1024
+SCRATCHPAD_RECENT_SECONDS = 2 * 3600
+TRANSCRIPT_OLD_DAYS = 90
+TERMINAL_JOB_STATES = {"done", "completed", "failed", "error", "cancelled", "canceled"}
+RISKS = ["none", "low", "medium", "high"]
+KINDS = ["trash", "cmd", "info"]
+HINT_RE = re.compile(
+    r"claude|codex|gpt|openai|anthropic|gemini|copilot|cursor|windsurf|cline|aider|ollama|llama|qwen|mlx|huggingface|lmstudio|mcp|agent|\bai\b|[-_.]ai\b|\bai[-_.]",
+    re.I,
+)
+
+HOME = os.path.expanduser("~")
+SCOUR_HOME = os.environ.get("SCOUR_HOME") or os.path.join(HOME, ".scour")
+REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+BASE_CATALOG = os.path.join(REPO, "catalog.tsv")
+PROMPT_FILE = os.path.join(REPO, "prompts", "classify.md")
+LOCAL_CATALOG = os.path.join(SCOUR_HOME, "catalog.local.tsv")
+IGNORE_FILE = os.path.join(SCOUR_HOME, "ignore.tsv")
+CANDIDATES_FILE = os.path.join(SCOUR_HOME, "candidates.tsv")
+RUNS_DIR = os.path.join(SCOUR_HOME, "runs")
+HISTORY_DIR = os.path.join(SCOUR_HOME, "catalog-history")
+AUDIT_LOG = os.path.join(SCOUR_HOME, "audit.log")
+
+# Never touched, never proposed, never listed as actionable, even if a catalog row says so.
+HARD_EXCLUSIONS = [
+    "~/.claude/settings.json", "~/.claude/settings.local.json", "~/.claude/CLAUDE.md",
+    "~/.claude/skills", "~/.claude/agents", "~/.claude/memory", "~/.claude/.credentials.json",
+    "~/.claude/projects/*/memory", "~/.claude.json",
+    "~/.codex/config.toml", "~/.codex/auth.json",
+    "~/Library/Application Support/orca/*.db", "~/Library/Application Support/orca/ai-vault",
+    "~/.skills-manager", "~/.agents", "~/.ssh", "~/.gnupg",
+    SCOUR_HOME,
+]
+# Roots whose large uncatalogued children get a discovery row in the checklist.
+TOOL_ROOTS = [
+    "~/.claude", "~/.codex", "~/.gemini",
+    "~/Library/Application Support/Claude", "~/Library/Application Support/Codex",
+    "~/Library/Application Support/Antigravity", "~/Library/Application Support/orca",
+]
+# Roots `scour refresh` walks for unknown tool folders.
+REFRESH_ROOTS = [
+    "~", "~/.config", "~/.cache", "~/.local/share",
+    "~/Library/Application Support", "~/Library/Caches", "~/Library/Logs",
+    "~/Library/Containers", "~/Library/Group Containers", "~/.npm/_npx/*/node_modules",
+]
+
+
+# ---------------------------------------------------------------- helpers
+
+def xp(p: str) -> str:
+    return os.path.expanduser(p)
+
+
+def tilde(p: str) -> str:
+    return "~" + p[len(HOME):] if p.startswith(HOME + "/") or p == HOME else p
+
+
+def human(kb: float) -> str:
+    if kb >= 1024 * 1024:
+        return "%.1f GB" % (kb / 1024 / 1024)
+    if kb >= 1024:
+        return "%.0f MB" % (kb / 1024)
+    return "%d KB" % kb
+
+
+def now_id() -> str:
+    return dt.datetime.now().strftime("%Y%m%d-%H%M")
+
+
+def du_kb(path: str) -> int:
+    try:
+        out = subprocess.run(["du", "-sk", path], capture_output=True, text=True, timeout=600).stdout
+        return int(out.split("\t")[0])
+    except Exception:
+        return 0
+
+
+def run_out(cmd: List[str], timeout: int = 15) -> str:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
+    except Exception:
+        return ""
+
+
+def app_running(name: str) -> bool:
+    return bool(run_out(["pgrep", "-f", "/%s.app/Contents/MacOS/" % name]).strip())
+
+
+def is_under(path: str, root: str) -> bool:
+    path, root = os.path.normpath(path), os.path.normpath(root)
+    return path == root or path.startswith(root + os.sep)
+
+
+def excluded_reason(path: str) -> str:
+    """Non-empty when `path` is, contains, or is inside a hard exclusion."""
+    for pat in HARD_EXCLUSIONS:
+        pat = xp(pat)
+        for ex in glob.glob(pat) or [pat]:
+            if is_under(path, ex):
+                return "protected path (%s)" % tilde(ex)
+            if is_under(ex, path):
+                return "contains protected path %s" % tilde(ex)
+    return ""
+
+
+def audit(run_id: str, action: str, item_id: str, path: str, size_kb: int, result: str) -> None:
+    os.makedirs(SCOUR_HOME, exist_ok=True)
+    line = "\t".join([dt.datetime.now().isoformat(timespec="seconds"), run_id, action, item_id, path, str(size_kb), result])
+    with open(AUDIT_LOG, "a") as f:
+        f.write(line + "\n")
+
+
+def read_tsv(path: str, ncols: int) -> List[List[str]]:
+    rows = []
+    if not os.path.exists(path):
+        return rows
+    with open(path) as f:
+        for n, line in enumerate(f, 1):
+            line = line.rstrip("\n")
+            if not line.strip() or line.startswith("#"):
+                continue
+            cols = line.split("\t")
+            if len(cols) != ncols:
+                print("warning: %s line %d has %d columns, expected %d; skipped" % (tilde(path), n, len(cols), ncols), file=sys.stderr)
+                continue
+            rows.append(cols)
+    return rows
+
+
+def ask(prompt: str) -> str:
+    try:
+        return input(prompt).strip()
+    except EOFError:
+        return ""
+
+
+# ---------------------------------------------------------------- catalog
+
+class Row:
+    def __init__(self, cols: List[str]):
+        self.id, self.tool, self.path_glob, self.kind, self.risk, self.gate, self.brief, self.added = cols
+
+
+def load_catalog() -> List[Row]:
+    rows: Dict[str, Row] = {}
+    for path in (BASE_CATALOG, LOCAL_CATALOG):
+        for cols in read_tsv(path, 8):
+            r = Row(cols)
+            if r.kind not in KINDS or r.risk not in RISKS:
+                print("warning: catalog row %s has bad kind/risk; skipped" % r.id, file=sys.stderr)
+                continue
+            rows[r.id] = r  # local rows win on duplicate ids
+    return list(rows.values())
+
+
+def last_refresh_date() -> str:
+    if not os.path.isdir(HISTORY_DIR):
+        return "never"
+    names = sorted(os.listdir(HISTORY_DIR))
+    return names[-1][:8] if names else "never"
+
+
+# ---------------------------------------------------------------- scan
+
+class Item:
+    def __init__(self, row_id: str, tool: str, path: str, kind: str, risk: str, gate: str, brief: str,
+                 size_kb: int = 0, blocked: str = "", cmd: Optional[List[str]] = None, note: str = ""):
+        self.row_id, self.tool, self.path, self.kind, self.risk, self.gate, self.brief = row_id, tool, path, kind, risk, gate, brief
+        self.size_kb, self.blocked, self.cmd, self.note = size_kb, blocked, cmd, note
+        self.n = 0
+
+    @property
+    def actionable(self) -> bool:
+        return self.kind != "info" and not self.blocked
+
+    def label(self) -> str:
+        if self.kind == "info":
+            return "info only"
+        if self.blocked:
+            return "blocked: " + self.blocked
+        if self.kind == "cmd":
+            return "not restorable"
+        return ""
+
+
+def gate_block(item: Item) -> str:
+    g = item.gate
+    if g.startswith("app:"):
+        return "quit %s first" % g[4:] if app_running(g[4:]) else ""
+    if g == "not-current-session":
+        try:
+            if dt.datetime.now().timestamp() - os.stat(item.path).st_mtime < SCRATCHPAD_RECENT_SECONDS:
+                return "modified in the last 2 hours, may belong to a live session"
+        except OSError:
+            return "cannot stat"
+    if g == "job-done":
+        state_file = os.path.join(os.path.dirname(item.path), "state.json")
+        try:
+            state = json.load(open(state_file)).get("state", "")
+        except Exception:
+            return "no readable state.json"
+        return "" if state in TERMINAL_JOB_STATES else "job state is '%s'" % state
+    if g == "docker":
+        return "" if run_out(["docker", "info", "--format", "{{.ID}}"], timeout=5).strip() else "docker daemon not running"
+    if g == "fda":
+        return "needs Full Disk Access"
+    return ""
+
+
+def expand_provider(r: Row) -> List[Item]:
+    name = r.path_glob[len("provider:"):]
+    items: List[Item] = []
+    if name == "claude-jobs-tmp":
+        for p in glob.glob(xp("~/.claude/jobs/*/tmp")):
+            items.append(Item(r.id, r.tool, p, "trash", r.risk, "job-done", r.brief))
+    elif name == "claude-old-transcripts":
+        cutoff = dt.datetime.now().timestamp() - TRANSCRIPT_OLD_DAYS * 86400
+        n = kb = 0
+        for p in glob.glob(xp("~/.claude/projects/*/*.jsonl")):
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            if st.st_mtime < cutoff:
+                n += 1
+                kb += st.st_size // 1024
+        if n:
+            items.append(Item(r.id, r.tool, xp("~/.claude/projects"), "info", r.risk, "-",
+                              "%d transcripts older than %d days. %s" % (n, TRANSCRIPT_OLD_DAYS, r.brief), size_kb=kb))
+    elif name == "orca-worktrees":
+        for p in sorted(set(glob.glob(xp("~/orca/workspaces/*")) + glob.glob(xp("~/orca/workspaces/*/*")))):
+            if not os.path.exists(os.path.join(p, ".git")):
+                continue
+            dirty = run_out(["git", "-C", p, "status", "--porcelain"], timeout=20).strip()
+            state = "DIRTY, has uncommitted changes" if dirty else "clean"
+            items.append(Item(r.id, r.tool, p, "info", r.risk, "-", "%s. %s" % (state, r.brief)))
+    elif name == "ollama-models":
+        for line in run_out(["ollama", "list"]).splitlines()[1:]:
+            parts = line.split()
+            if len(parts) < 4 or parts[2] == "-":
+                continue  # header or cloud stub
+            model, size, unit = parts[0], parts[2], parts[3]
+            kb = float(size) * {"GB": 1024 * 1024, "MB": 1024, "KB": 1}.get(unit, 0)
+            items.append(Item(r.id, r.tool, "ollama model " + model, "cmd", r.risk, "-", r.brief,
+                              size_kb=int(kb), cmd=["ollama", "rm", model]))
+    elif name == "docker":
+        kb = 0
+        for line in run_out(["docker", "system", "df", "--format", "{{.Reclaimable}}"], timeout=20).splitlines():
+            m = re.match(r"([\d.]+)\s*([kMG]?B)", line)
+            if m:
+                kb += float(m.group(1)) * {"GB": 1024 * 1024, "MB": 1024, "kB": 1, "B": 0}.get(m.group(2), 0)
+        if kb:
+            items.append(Item(r.id, r.tool, "docker system prune -f", "cmd", r.risk, "docker", r.brief,
+                              size_kb=int(kb), cmd=["docker", "system", "prune", "-f"]))
+    return items
+
+
+def scan(catalog: List[Row]) -> List[Item]:
+    items: List[Item] = []
+    covered: List[str] = []
+    for r in catalog:
+        if r.path_glob.startswith("provider:"):
+            items.extend(expand_provider(r))
+            continue
+        for p in sorted(glob.glob(xp(r.path_glob))):
+            covered.append(p)
+            items.append(Item(r.id, r.tool, p, r.kind, r.risk, r.gate, r.brief))
+    for it in items:
+        if it.kind == "info" and it.row_id in ("claude-code.old-transcripts",):
+            continue
+        if not it.cmd:
+            it.size_kb = du_kb(it.path) if os.path.lexists(it.path) else 0
+        it.blocked = gate_block(it) if it.kind != "info" else ""
+        if it.kind != "info" and not it.blocked:
+            ex = excluded_reason(it.path) if not it.cmd else ""
+            if ex:
+                it.blocked = ex
+        if it.kind != "info" and not it.cmd and os.path.islink(it.path):
+            it.blocked = "is a symlink"
+    # discovery: big uncatalogued children of known tool roots
+    for root in TOOL_ROOTS:
+        root = xp(root)
+        if not os.path.isdir(root):
+            continue
+        for child in sorted(os.listdir(root)):
+            p = os.path.join(root, child)
+            if not os.path.isdir(p) or any(is_under(p, c) or is_under(c, p) for c in covered) or excluded_reason(p):
+                continue
+            kb = du_kb(p)
+            if kb >= DISCOVERY_MIN_KB:
+                items.append(Item("discovery", tilde(root), p, "info", "medium", "-",
+                                  "not in catalog, run `scour refresh` to classify", size_kb=kb))
+    items = [it for it in items if it.size_kb > 0 or it.kind == "cmd" or it.blocked == "is a symlink"]
+    items.sort(key=lambda it: (it.tool, -it.size_kb))
+    for n, it in enumerate(items, 1):
+        it.n = n
+    return items
+
+
+# ---------------------------------------------------------------- checklist
+
+def quarantine_summary() -> Tuple[int, int, int, int]:
+    runs = list_runs()
+    n = kb = old_n = old_kb = 0
+    for r in runs:
+        if r["quarantined_kb"] == 0:
+            continue
+        n += 1
+        kb += r["quarantined_kb"]
+        if r["age_days"] >= RETENTION_DAYS:
+            old_n += 1
+            old_kb += r["quarantined_kb"]
+    return n, kb, old_n, old_kb
+
+
+def checklist_text(items: List[Item]) -> str:
+    out = []
+    out.append("SCOUR MEGA CHECKLIST  %s" % dt.datetime.now().strftime("%Y-%m-%d %H:%M"))
+    out.append("Risk: none = rebuilt automatically | low = re-download or minor state | medium = some history/state/logins lost | high = your work or credentials")
+    total = 0
+    tool = None
+    for it in items:
+        if it.tool != tool:
+            tool = it.tool
+            sub = sum(i.size_kb for i in items if i.tool == tool)
+            out.append("")
+            out.append("== %s  (%s)" % (tool, human(sub)))
+            out.append("  %3s  %9s  %-6s  %s" % ("#", "size", "risk", "path | brief"))
+        note = it.label()
+        out.append("  %3d  %9s  %-6s  %s" % (it.n, human(it.size_kb), it.risk, tilde(it.path)))
+        out.append("  %3s  %9s  %-6s    %s%s" % ("", "", "", it.brief, ("  [%s]" % note) if note else ""))
+        total += it.size_kb
+    out.append("")
+    actionable = sum(i.size_kb for i in items if i.actionable)
+    out.append("TOTAL found %s; actionable now %s; info-only or blocked %s" % (human(total), human(actionable), human(total - actionable)))
+    n, kb, old_n, old_kb = quarantine_summary()
+    if n:
+        out.append("Quarantine holds %d run(s) / %s; %d run(s) (%s) past %d days, run `scour purge` to free them"
+                   % (n, human(kb), old_n, human(old_kb), RETENTION_DAYS))
+    disc = [i for i in items if i.row_id == "discovery"]
+    if disc:
+        out.append("%d uncatalogued folder(s) found (last refresh: %s). Run `scour refresh` to classify them." % (len(disc), last_refresh_date()))
+    return "\n".join(out)
+
+
+# ---------------------------------------------------------------- selection
+
+def parse_selection(text: str, items: List[Item]) -> Tuple[Optional[set], str]:
+    """Returns (set of item numbers, error). Empty set + '' means 'nothing'."""
+    by_n = {it.n: it for it in items}
+    sel: set = set()
+    tokens = [t for t in re.split(r"[,\s]+", text.strip()) if t]
+    if not tokens:
+        return None, "type a bundle (none, low, all-ok), ids like 1,4,7-12, or q"
+    for t in tokens:
+        if t == "q":
+            return None, "quit"
+        if t == "none":
+            sel |= {i.n for i in items if i.actionable and i.kind == "trash" and i.risk == "none"}
+        elif t == "low":
+            sel |= {i.n for i in items if i.actionable and i.kind == "trash" and i.risk in ("none", "low")}
+        elif t == "all-ok":
+            sel |= {i.n for i in items if i.actionable and i.kind == "trash"}
+        elif re.fullmatch(r"-\d+", t):
+            sel.discard(int(t[1:]))
+        elif re.fullmatch(r"\d+-\d+", t):
+            a, b = map(int, t.split("-"))
+            sel |= set(range(a, b + 1))
+        elif t.isdigit():
+            sel.add(int(t))
+        else:
+            return None, "unknown token '%s'" % t
+    bad = [n for n in sorted(sel) if n not in by_n]
+    if bad:
+        return None, "no such item(s): %s" % ", ".join(map(str, bad))
+    for n in sorted(sel):
+        it = by_n[n]
+        if it.kind == "info":
+            return None, "#%d is info only and cannot be selected" % n
+        if it.blocked:
+            return None, "#%d is blocked: %s" % (n, it.blocked)
+    return sel, ""
+
+
+def review_text(chosen: List[Item], run_id: str) -> str:
+    out = ["", "REVIEW  run %s" % run_id, "Destination: %s" % tilde(os.path.join(RUNS_DIR, run_id, "files")),
+           "Purge eligible on or after: %s (RETENTION_DAYS=%d)" % ((dt.date.today() + dt.timedelta(days=RETENTION_DAYS)).isoformat(), RETENTION_DAYS), ""]
+    tool = None
+    for it in chosen:
+        if it.tool != tool:
+            tool = it.tool
+            out.append("== %s" % tool)
+        gate = gate_block(it) if it.kind != "info" else ""
+        flag = "  !! NOW BLOCKED: %s, will be skipped" % gate if gate else ""
+        out.append("  %3d  %9s  %-6s  %s%s" % (it.n, human(it.size_kb), it.risk, tilde(it.path), flag))
+        if it.risk == "high":
+            out.append("                            you will lose: %s" % it.brief)
+        if it.kind == "cmd":
+            out.append("                            NOT RESTORABLE, runs: %s" % " ".join(it.cmd or []))
+    trash_kb = sum(i.size_kb for i in chosen if i.kind == "trash")
+    cmd_kb = sum(i.size_kb for i in chosen if i.kind == "cmd")
+    out.append("")
+    out.append("To quarantine (restorable): %s   Irreversible commands: %s" % (human(trash_kb), human(cmd_kb)))
+    return "\n".join(out)
+
+
+def write_web_review(items: List[Item], path: str) -> None:
+    rows = []
+    for it in items:
+        dis = "" if it.actionable else " disabled"
+        rows.append("<tr><td><input type=checkbox value=%d%s></td><td>%d</td><td>%s</td><td class=r-%s>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>"
+                    % (it.n, dis, it.n, html.escape(it.tool), it.risk, it.risk, human(it.size_kb), html.escape(tilde(it.path)),
+                       html.escape(it.brief + ((" [" + it.label() + "]") if it.label() else ""))))
+    page = """<!doctype html><html><head><meta charset=utf-8><title>Scour checklist</title>
+<style>body{font:14px -apple-system,sans-serif;margin:24px;background:#fff;color:#111}table{border-collapse:collapse;width:100%%}
+td,th{padding:4px 8px;border-bottom:1px solid #ddd;text-align:left;vertical-align:top}.r-none{color:#2a7}.r-low{color:#283}.r-medium{color:#b70}.r-high{color:#c22;font-weight:600}
+textarea{width:100%%;height:60px;font:13px monospace}@media(prefers-color-scheme:dark){body{background:#111;color:#eee}td,th{border-color:#333}}</style></head>
+<body><h2>Scour checklist</h2><p>Tick items, then copy the id list below into the terminal prompt.</p>
+<table><tr><th></th><th>#</th><th>tool</th><th>risk</th><th>size</th><th>path</th><th>brief</th></tr>%s</table>
+<p>Selected ids:</p><textarea id=out readonly></textarea>
+<script>const o=document.getElementById('out');document.querySelectorAll('input').forEach(c=>c.onchange=()=>{o.value=[...document.querySelectorAll('input:checked')].map(c=>c.value).join(',')})</script>
+</body></html>""" % "\n".join(rows)
+    with open(path, "w") as f:
+        f.write(page)
+
+
+# ---------------------------------------------------------------- clean
+
+def unique_dest(d: str) -> str:
+    if not os.path.lexists(d):
+        return d
+    k = 2
+    while os.path.lexists("%s-%d" % (d, k)):
+        k += 1
+    return "%s-%d" % (d, k)
+
+
+def same_volume(a: str, b: str) -> bool:
+    try:
+        return os.stat(a).st_dev == os.stat(b).st_dev
+    except OSError:
+        return False
+
+
+def allowed_root(path: str) -> bool:
+    return is_under(path, HOME) or fnmatch.fnmatch(path, "/private/tmp/claude-*/*")
+
+
+def manifest_path(run_id: str) -> str:
+    return os.path.join(RUNS_DIR, run_id, "manifest.tsv")
+
+
+def append_manifest(run_id: str, cols: List[str]) -> None:
+    with open(manifest_path(run_id), "a") as f:
+        f.write("\t".join(cols) + "\n")
+
+
+def do_clean(chosen: List[Item], run_id: str, checklist: str, selection_note: str, dry: bool) -> None:
+    run_dir = os.path.join(RUNS_DIR, run_id)
+    files_dir = os.path.join(run_dir, "files")
+    if not dry:
+        os.makedirs(files_dir, exist_ok=True)
+        with open(os.path.join(run_dir, "checklist.txt"), "w") as f:
+            f.write(checklist + "\n")
+        with open(os.path.join(run_dir, "selection.txt"), "w") as f:
+            f.write(selection_note + "\n")
+        with open(manifest_path(run_id), "w") as f:
+            f.write("# id\ttool\toriginal_path\tquarantine_path\tsize_kb\trisk\tkind\tstatus\n")
+    moved_kb = freed_kb = 0
+    skipped: List[str] = []
+    for it in chosen:
+        tag = "[dry-run] " if dry else ""
+        reason = gate_block(it)
+        if reason:
+            skipped.append("#%d %s: %s" % (it.n, tilde(it.path), reason))
+            continue
+        if it.kind == "cmd":
+            print("%srun  %s" % (tag, " ".join(it.cmd or [])))
+            if not dry:
+                res = subprocess.run(it.cmd or [], capture_output=True, text=True)
+                ok = res.returncode == 0
+                append_manifest(run_id, [str(it.n), it.tool, it.path, "-", str(it.size_kb), it.risk, "cmd", "cmd-irreversible" if ok else "cmd-failed"])
+                audit(run_id, "cmd", it.row_id, it.path, it.size_kb, "ok" if ok else "failed: " + res.stderr.strip()[:200])
+                if ok:
+                    freed_kb += it.size_kb
+                else:
+                    skipped.append("#%d %s: command failed: %s" % (it.n, it.path, res.stderr.strip()[:200]))
+            continue
+        for check, why in ((not os.path.lexists(it.path), "no longer exists"),
+                           (os.path.islink(it.path), "is a symlink"),
+                           (not allowed_root(it.path), "outside home or Claude scratch space"),
+                           (bool(excluded_reason(it.path)), excluded_reason(it.path)),
+                           (not dry and not same_volume(it.path, SCOUR_HOME), "on a different volume than ~/.scour (would copy, not rename)")):
+            if check:
+                skipped.append("#%d %s: %s" % (it.n, tilde(it.path), why))
+                break
+        else:
+            dest = unique_dest(os.path.join(files_dir, re.sub(r"[^\w.-]+", "_", it.tool), os.path.basename(it.path.rstrip("/"))))
+            print("%smove %s  ->  %s" % (tag, tilde(it.path), tilde(dest)))
+            if dry:
+                moved_kb += it.size_kb
+                continue
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            try:
+                os.rename(it.path, dest)
+            except OSError as e:
+                skipped.append("#%d %s: %s" % (it.n, tilde(it.path), e.strerror))
+                audit(run_id, "quarantine", it.row_id, it.path, it.size_kb, "failed: " + str(e.strerror))
+                continue
+            moved_kb += it.size_kb
+            append_manifest(run_id, [str(it.n), it.tool, it.path, dest, str(it.size_kb), it.risk, it.kind, "quarantined"])
+            audit(run_id, "quarantine", it.row_id, it.path, it.size_kb, "ok")
+    print("")
+    print("%sQuarantined %s (restorable). Freed now by irreversible commands: %s." % ("[dry-run] " if dry else "", human(moved_kb), human(freed_kb)))
+    for s in skipped:
+        print("skipped  " + s)
+    if not dry:
+        eligible = (dt.date.today() + dt.timedelta(days=RETENTION_DAYS)).isoformat()
+        print("Run folder: %s" % tilde(run_dir))
+        print("This space returns when you run `scour purge` on or after %s. `scour restore %s` undoes it until then." % (eligible, run_id))
+
+
+def cmd_clean(args: argparse.Namespace) -> int:
+    catalog = load_catalog()
+    print("Scanning %d catalog rows..." % len(catalog), file=sys.stderr)
+    items = scan(catalog)
+    text = checklist_text(items)
+    print(text)
+    if args.scan_only or not items:
+        return 0
+    if args.web:
+        page = os.path.join(tempfile.mkdtemp(prefix="scour-"), "checklist.html")
+        write_web_review(items, page)
+        subprocess.run(["open", page])
+        print("\nOpened %s. Tick items there and paste the id list below." % page)
+    while True:
+        print("")
+        text_in = ask("Select: none | low | all-ok | ids like 1,4,7-12 | -3 drops | q quits > ")
+        sel, err = parse_selection(text_in, items)
+        if err == "quit":
+            print("Nothing done.")
+            return 0
+        if err:
+            print("  " + err)
+            continue
+        chosen = [it for it in items if it.n in sel]
+        if not chosen:
+            print("  nothing selected")
+            continue
+        run_id = unique_dest(os.path.join(RUNS_DIR, now_id()))[len(RUNS_DIR) + 1:]
+        print(review_text(chosen, run_id))
+        trash_kb = sum(i.size_kb for i in chosen if i.kind == "trash")
+        n_trash = sum(1 for i in chosen if i.kind == "trash")
+        answer = ask("Type YES to quarantine %d item(s) (%s) into %s, e to edit, anything else cancels > "
+                     % (n_trash, human(trash_kb), tilde(os.path.join(RUNS_DIR, run_id))))
+        if answer == "e":
+            continue
+        if answer != "YES":
+            print("Cancelled. Nothing done.")
+            return 0
+        cmds = [i for i in chosen if i.kind == "cmd"]
+        note = "selection: %s\nconfirmation: %s" % (text_in, answer)
+        if cmds:
+            a2 = ask("Type IRREVERSIBLE to also run %d command(s) (%s) that cannot be restored, anything else skips them > "
+                     % (len(cmds), human(sum(i.size_kb for i in cmds))))
+            note += "\nirreversible: %s" % a2
+            if a2 != "IRREVERSIBLE":
+                chosen = [i for i in chosen if i.kind != "cmd"]
+                print("Irreversible commands dropped.")
+        do_clean(chosen, run_id, text, note, args.dry_run)
+        return 0
+
+
+# ---------------------------------------------------------------- runs / restore / purge
+
+def list_runs() -> List[dict]:
+    runs = []
+    if not os.path.isdir(RUNS_DIR):
+        return runs
+    for name in sorted(os.listdir(RUNS_DIR)):
+        d = os.path.join(RUNS_DIR, name)
+        if not os.path.isdir(d):
+            continue
+        try:
+            started = dt.datetime.strptime(name[:13], "%Y%m%d-%H%M")
+        except ValueError:
+            started = dt.datetime.fromtimestamp(os.stat(d).st_mtime)
+        rows = read_tsv(manifest_path(name), 8)
+        statuses: Dict[str, int] = {}
+        qkb = 0
+        for r in rows:
+            statuses[r[7]] = statuses.get(r[7], 0) + 1
+            if r[7] == "quarantined":
+                qkb += int(r[4])
+        runs.append({"id": name, "dir": d, "age_days": (dt.datetime.now() - started).days, "rows": rows,
+                     "statuses": statuses, "quarantined_kb": qkb})
+    return runs
+
+
+def cmd_runs(_args: argparse.Namespace) -> int:
+    runs = list_runs()
+    if not runs:
+        print("No runs yet.")
+        return 0
+    print("%-14s %5s  %9s  %s" % ("run", "age", "held", "items"))
+    for r in runs:
+        st = ", ".join("%d %s" % (v, k) for k, v in sorted(r["statuses"].items()))
+        flag = "  purge-eligible" if r["age_days"] >= RETENTION_DAYS and r["quarantined_kb"] else ""
+        print("%-14s %4dd  %9s  %s%s" % (r["id"], r["age_days"], human(r["quarantined_kb"]), st, flag))
+    return 0
+
+
+def rewrite_manifest(run_id: str, rows: List[List[str]]) -> None:
+    with open(manifest_path(run_id), "w") as f:
+        f.write("# id\ttool\toriginal_path\tquarantine_path\tsize_kb\trisk\tkind\tstatus\n")
+        for r in rows:
+            f.write("\t".join(r) + "\n")
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    rows = read_tsv(manifest_path(args.run_id), 8)
+    if not rows:
+        print("No manifest for run %s" % args.run_id)
+        return 1
+    want = None if args.ids in ("all", None) else {t for t in re.split(r"[,\s]+", args.ids) if t}
+    done = 0
+    for r in rows:
+        iid, tool, orig, qpath, kb, risk, kind, status = r
+        if status != "quarantined" or (want is not None and iid not in want):
+            continue
+        if os.path.lexists(orig):
+            if not args.force:
+                print("skip #%s %s: original path exists again (use --force to quarantine the newer one first)" % (iid, tilde(orig)))
+                continue
+            repl = unique_dest(qpath + ".replaced")
+            os.rename(orig, repl)
+            rows.append([iid + "r", tool, orig, repl, str(du_kb(repl)), risk, kind, "quarantined"])
+            audit(args.run_id, "quarantine-replaced", iid, orig, du_kb(repl), "ok")
+        os.makedirs(os.path.dirname(orig), exist_ok=True)
+        try:
+            os.rename(qpath, orig)
+        except OSError as e:
+            print("fail #%s %s: %s" % (iid, tilde(orig), e.strerror))
+            audit(args.run_id, "restore", iid, orig, int(kb), "failed: " + str(e.strerror))
+            continue
+        r[7] = "restored"
+        audit(args.run_id, "restore", iid, orig, int(kb), "ok")
+        print("restored #%s %s" % (iid, tilde(orig)))
+        done += 1
+    rewrite_manifest(args.run_id, rows)
+    print("%d item(s) restored." % done)
+    return 0
+
+
+def disk_pressure() -> Tuple[bool, str]:
+    u = shutil.disk_usage(HOME)
+    free_gb = u.free / 1e9
+    pct = u.free / u.total * 100
+    return (pct < 10 or free_gb < 20), "%.0f GB free (%.0f%%)" % (free_gb, pct)
+
+
+def cmd_purge(args: argparse.Namespace) -> int:
+    runs = [r for r in list_runs() if r["quarantined_kb"]]
+    pressure, desc = disk_pressure()
+    if args.early:
+        if not pressure:
+            print("Disk is not under pressure (%s). Early purge refused; wait for the %d-day retention or free space another way." % (desc, RETENTION_DAYS))
+            return 1
+        print("Disk pressure detected (%s). Runs younger than %d days are offered too." % (desc, RETENTION_DAYS))
+        eligible = runs
+    else:
+        eligible = [r for r in runs if r["age_days"] >= RETENTION_DAYS]
+        if pressure:
+            print("Note: disk is under pressure (%s). `scour purge --early` can offer younger runs." % desc)
+    if not eligible:
+        print("Nothing eligible for purge. %d run(s) still inside the %d-day retention." % (len(runs), RETENTION_DAYS))
+        return 0
+    print("%-14s %5s  %9s" % ("run", "age", "held"))
+    for r in eligible:
+        print("%-14s %4dd  %9s" % (r["id"], r["age_days"], human(r["quarantined_kb"])))
+    pick = ask("Run ids to purge (space separated) or all > ")
+    chosen = eligible if pick.strip() == "all" else [r for r in eligible if r["id"] in pick.split()]
+    if not chosen:
+        print("Nothing done.")
+        return 0
+    total = sum(r["quarantined_kb"] for r in chosen)
+    if ask("Type PURGE to permanently delete %d run(s), %s. This cannot be undone > " % (len(chosen), human(total))) != "PURGE":
+        print("Cancelled. Nothing done.")
+        return 0
+    for r in chosen:
+        shutil.rmtree(os.path.join(r["dir"], "files"), ignore_errors=True)
+        rows = r["rows"]
+        for row in rows:
+            if row[7] == "quarantined":
+                row[7] = "purged"
+        rewrite_manifest(r["id"], rows)
+        audit(r["id"], "purge", "-", r["dir"], r["quarantined_kb"], "ok")
+        print("purged %s (%s)" % (r["id"], human(r["quarantined_kb"])))
+    print("Freed %s. Manifests and checklists kept for the audit trail." % human(total))
+    return 0
+
+
+# ---------------------------------------------------------------- refresh
+
+def ignore_globs() -> List[str]:
+    return [xp(r[0]) for r in read_tsv(IGNORE_FILE, 3)]
+
+
+def covered_paths(catalog: List[Row]) -> List[str]:
+    out = []
+    for r in catalog:
+        if r.path_glob.startswith("provider:"):
+            continue
+        out.extend(glob.glob(xp(r.path_glob)) or [xp(r.path_glob)])
+    return out
+
+
+def find_candidates(catalog: List[Row]) -> List[List[str]]:
+    covered = covered_paths(catalog) + [xp(p) for p in HARD_EXCLUSIONS]
+    ignores = ignore_globs()
+    seen = set()
+    cands: List[List[str]] = []
+    for root_glob in REFRESH_ROOTS:
+        for root in glob.glob(xp(root_glob)):
+            if not os.path.isdir(root):
+                continue
+            for child in sorted(os.listdir(root)):
+                p = os.path.join(root, child)
+                if p in seen or not os.path.isdir(p) or os.path.islink(p):
+                    continue
+                if root == HOME and not child.startswith("."):
+                    continue  # only dot-dirs at the top of $HOME
+                seen.add(p)
+                if any(is_under(p, c) or is_under(c, p) for c in covered):
+                    continue
+                if any(fnmatch.fnmatch(p, g) or is_under(p, g) for g in ignores):
+                    continue
+                hint = bool(HINT_RE.search(child))
+                kb = du_kb(p)
+                if kb < REFRESH_MIN_KB and not hint:
+                    continue
+                try:
+                    sample = ";".join(sorted(os.listdir(p))[:5])
+                    mtime = dt.date.fromtimestamp(os.stat(p).st_mtime).isoformat()
+                except OSError:
+                    sample, mtime = "", ""
+                cands.append([p, str(kb), mtime, sample, "y" if hint else "n", ""])
+    for app in sorted(glob.glob("/Applications/*.app")):
+        name = os.path.basename(app)[:-4]
+        if HINT_RE.search(name) and not any(("app:" + name) == r.gate for r in catalog):
+            cands.append([app, "0", "", "application bundle", "y", "installed app not referenced by any catalog gate"])
+    for cmd, label in ((["brew", "list", "--formula"], "brew formula"), (["npm", "ls", "-g", "--depth=0", "--parseable"], "global npm package")):
+        for line in run_out(cmd, timeout=30).splitlines():
+            name = os.path.basename(line.strip())
+            if name and HINT_RE.search(name):
+                cands.append([name, "0", "", label, "y", "installed tool, data dir unknown"])
+    cands.sort(key=lambda c: (-int(c[1]), c[0]))
+    return cands
+
+
+def cmd_refresh(args: argparse.Namespace) -> int:
+    catalog = load_catalog()
+    if args.apply:
+        proposals = json.load(open(args.apply))
+        return apply_proposals(proposals, "refresh:%s" % (args.origin or "manual"))
+    print("Scanning for uncatalogued folders...", file=sys.stderr)
+    cands = find_candidates(catalog)
+    os.makedirs(SCOUR_HOME, exist_ok=True)
+    with open(CANDIDATES_FILE, "w") as f:
+        f.write("# path\tsize_kb\tmtime\tsample\thint\tnote\n")
+        for c in cands:
+            f.write("\t".join(c) + "\n")
+    print("CANDIDATES  (%d)  written to %s" % (len(cands), tilde(CANDIDATES_FILE)))
+    print("  %9s  %-4s  %s" % ("size", "hint", "path | sample"))
+    for c in cands:
+        print("  %9s  %-4s  %s" % (human(int(c[1])), c[4], tilde(c[0])))
+        if c[3] or c[5]:
+            print("  %9s  %-4s    %s" % ("", "", (c[3] + ("  (" + c[5] + ")" if c[5] else ""))[:140]))
+    if not cands:
+        return 0
+    if args.classify and args.classify != "none":
+        proposals = classify_with_ollama(cands, args.classify)
+        if proposals is None:
+            return 1
+        return apply_proposals(proposals, "refresh:ollama")
+    print("\nNext: `scour refresh --classify ollama` (local model), or run `/scour refresh` inside an agent, or append rows to %s by hand." % tilde(LOCAL_CATALOG))
+    return 0
+
+
+def ollama_model(spec: str) -> Optional[str]:
+    if ":" in spec and spec.split(":", 1)[1]:
+        return spec.split(":", 1)[1]
+    if os.environ.get("SCOUR_OLLAMA_MODEL"):
+        return os.environ["SCOUR_OLLAMA_MODEL"]
+    url = os.environ.get("SCOUR_OLLAMA_URL", "http://localhost:11434")
+    try:
+        tags = json.load(urllib.request.urlopen(url + "/api/tags", timeout=5)).get("models", [])
+    except Exception as e:
+        print("Ollama not reachable at %s (%s). Start Ollama or set SCOUR_OLLAMA_URL." % (url, e), file=sys.stderr)
+        return None
+    local = [m["name"] for m in tags if not m.get("remote_model")]
+    for m in local:
+        if m.lower().startswith("qwen"):
+            return m
+    if local:
+        print("No Qwen model installed; using %s. `ollama pull qwen3:8b` for the recommended model." % local[0], file=sys.stderr)
+        return local[0]
+    print("No local Ollama models. Run `ollama pull qwen3:8b`.", file=sys.stderr)
+    return None
+
+
+def classify_with_ollama(cands: List[List[str]], spec: str) -> Optional[List[dict]]:
+    model = ollama_model(spec)
+    if not model:
+        return None
+    url = os.environ.get("SCOUR_OLLAMA_URL", "http://localhost:11434")
+    system = open(PROMPT_FILE).read()
+    proposals: List[dict] = []
+    print("Classifying %d candidates with %s..." % (len(cands), model), file=sys.stderr)
+    for i in range(0, len(cands), 20):
+        batch = cands[i:i + 20]
+        user = "path\tsize_kb\tmtime\tsample\thint\tnote\n" + "\n".join("\t".join(c) for c in batch)
+        body = json.dumps({"model": model, "stream": False, "format": "json",
+                           "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}).encode()
+        req = urllib.request.Request(url + "/api/chat", data=body, headers={"Content-Type": "application/json"})
+        try:
+            content = json.load(urllib.request.urlopen(req, timeout=600))["message"]["content"]
+            data = json.loads(content)
+        except Exception as e:
+            print("batch %d: model returned unusable output (%s); marking batch for review" % (i // 20 + 1, e), file=sys.stderr)
+            data = []
+        if isinstance(data, dict):
+            data = data.get("proposals") or data.get("items") or [data]
+        got = {d.get("path") for d in data if isinstance(d, dict)}
+        for c in batch:
+            if c[0] not in got:
+                data.append({"path": c[0], "decision": "review", "reason": "model gave no answer"})
+        proposals.extend(d for d in data if isinstance(d, dict))
+    return proposals
+
+
+def validate_proposal(p: dict) -> Tuple[dict, str]:
+    """Normalises one proposal; returns (proposal, problem). A problem downgrades it to review."""
+    path = str(p.get("path", "")).strip()
+    q = {"path": path, "decision": p.get("decision", "review"), "tool": str(p.get("tool", "")).strip()[:40] or "Unknown",
+         "kind": p.get("kind", "trash"), "risk": p.get("risk", "medium"), "gate": str(p.get("gate", "-")).strip() or "-",
+         "brief": str(p.get("brief", "")).strip()[:160], "reason": str(p.get("reason", "")).strip()[:160]}
+    if not (path.startswith("~") or path.startswith("/")):
+        return q, "path must be absolute or start with ~"
+    if q["decision"] not in ("row", "ignore", "review"):
+        return q, "decision must be row, ignore or review"
+    if q["decision"] == "row":
+        if q["kind"] not in ("trash", "info"):
+            return q, "kind must be trash or info"
+        if q["risk"] not in RISKS:
+            return q, "risk must be one of " + ",".join(RISKS)
+        if not q["brief"]:
+            return q, "brief is required"
+        ex = excluded_reason(xp(path))
+        if ex:
+            return q, ex
+        if q["gate"].startswith("app:") and not os.path.isdir("/Applications/%s.app" % q["gate"][4:]):
+            q["gate"] = "-"
+        elif q["gate"] not in ("-",) and not q["gate"].startswith("app:"):
+            q["gate"] = "-"
+    return q, ""
+
+
+def apply_proposals(raw: List[dict], origin: str) -> int:
+    rows = []
+    for p in raw:
+        q, problem = validate_proposal(p)
+        if problem:
+            q["decision"], q["reason"] = "review", (problem + "; " + q["reason"]).strip("; ")
+        rows.append(q)
+    rows.sort(key=lambda q: ({"row": 0, "ignore": 1, "review": 2}[q["decision"]], q["path"]))
+    print("\nPROPOSALS  (%s)" % origin)
+    print("  %3s  %-7s  %-5s  %-6s  %s" % ("#", "action", "kind", "risk", "path | brief / reason"))
+    for n, q in enumerate(rows, 1):
+        q["n"] = n
+        act = {"row": "+row", "ignore": "~ignore", "review": "?review"}[q["decision"]]
+        print("  %3d  %-7s  %-5s  %-6s  %s" % (n, act, q["kind"] if q["decision"] == "row" else "", q["risk"] if q["decision"] == "row" else "", q["path"]))
+        print("  %3s  %-7s  %-5s  %-6s    %s" % ("", "", "", "", (q["brief"] + ("  (" + q["reason"] + ")" if q["reason"] else "")) or q["reason"]))
+    selectable = [q for q in rows if q["decision"] != "review"]
+    if not selectable:
+        print("Nothing to apply; everything needs a human look.")
+        return 0
+    while True:
+        text = ask("\nApply which? all | ids like 1,3-5 | q > ")
+        if text == "q":
+            print("Nothing written.")
+            return 0
+        if text == "all":
+            chosen = selectable
+        else:
+            try:
+                ids = set()
+                for t in re.split(r"[,\s]+", text):
+                    if re.fullmatch(r"\d+-\d+", t):
+                        a, b = map(int, t.split("-"))
+                        ids |= set(range(a, b + 1))
+                    elif t.isdigit():
+                        ids.add(int(t))
+                    elif t:
+                        raise ValueError(t)
+            except ValueError as e:
+                print("  unknown token %s" % e)
+                continue
+            chosen = [q for q in selectable if q["n"] in ids]
+            if len(chosen) != len(ids):
+                print("  some ids are not applicable (review rows cannot be applied)")
+                continue
+        if not chosen:
+            print("  nothing selected")
+            continue
+        break
+    if ask("Type YES to append %d change(s) to %s > " % (len(chosen), tilde(SCOUR_HOME))) != "YES":
+        print("Cancelled. Nothing written.")
+        return 0
+    ts = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    hist = os.path.join(HISTORY_DIR, ts)
+    os.makedirs(hist, exist_ok=True)
+    for f in (LOCAL_CATALOG, IGNORE_FILE):
+        if os.path.exists(f):
+            shutil.copy2(f, hist)
+    today = dt.date.today().isoformat()
+    existing = {r.id for r in load_catalog()}
+    with open(LOCAL_CATALOG, "a") as cat, open(IGNORE_FILE, "a") as ign:
+        if os.path.getsize(LOCAL_CATALOG) == 0:
+            cat.write("# id\ttool\tpath_glob\tkind\trisk\tgate\tbrief\tadded\n")
+        if os.path.getsize(IGNORE_FILE) == 0:
+            ign.write("# path_glob\treason\tadded\n")
+        for q in chosen:
+            path = tilde(xp(q["path"]))
+            if q["decision"] == "row":
+                base = "local." + re.sub(r"[^a-z0-9]+", "-", (q["tool"] + "-" + os.path.basename(path.rstrip("/"))).lower()).strip("-")
+                rid, k = base, 2
+                while rid in existing:
+                    rid, k = "%s-%d" % (base, k), k + 1
+                existing.add(rid)
+                cat.write("\t".join([rid, q["tool"], path, q["kind"], q["risk"], q["gate"], q["brief"].replace("\t", " "), "%s %s" % (today, origin)]) + "\n")
+                audit("refresh", "catalog-add", rid, path, 0, origin)
+                print("+ %s" % path)
+            else:
+                ign.write("\t".join([path, (q["reason"] or q["brief"] or "not AI related").replace("\t", " "), "%s %s" % (today, origin)]) + "\n")
+                audit("refresh", "ignore-add", "-", path, 0, origin)
+                print("~ %s" % path)
+    print("Backup of previous files in %s" % tilde(hist))
+    return 0
+
+
+# ---------------------------------------------------------------- main
+
+def main(argv: List[str]) -> int:
+    ap = argparse.ArgumentParser(prog="scour", description="Auditable, restorable cleaner for AI-agent residues on macOS.")
+    sub = ap.add_subparsers(dest="cmd")
+    c = sub.add_parser("clean", help="scan, checklist, select, review, confirm, quarantine (default)")
+    c.add_argument("--dry-run", action="store_true")
+    c.add_argument("--web", action="store_true", help="also open the checklist as an HTML page")
+    c.add_argument("--scan-only", action="store_true")
+    c.set_defaults(fn=cmd_clean)
+    sub.add_parser("runs", help="list quarantine runs").set_defaults(fn=cmd_runs)
+    r = sub.add_parser("restore", help="move quarantined items back")
+    r.add_argument("run_id")
+    r.add_argument("ids", nargs="?", default="all", help="comma separated item ids, or all")
+    r.add_argument("--force", action="store_true", help="if the original path exists again, quarantine that first")
+    r.set_defaults(fn=cmd_restore)
+    p = sub.add_parser("purge", help="permanently delete runs past the %d-day retention" % RETENTION_DAYS)
+    p.add_argument("--early", action="store_true", help="offer younger runs too; allowed only under disk pressure")
+    p.set_defaults(fn=cmd_purge)
+    f = sub.add_parser("refresh", help="find uncatalogued folders; optionally classify them with a local Ollama model")
+    f.add_argument("--classify", default="none", help="none | ollama | ollama:<model>")
+    f.add_argument("--apply", help="JSON file of proposals (from an agent) to review and apply")
+    f.add_argument("--origin", help="who produced the proposals, e.g. claude, codex, antigravity")
+    f.set_defaults(fn=cmd_refresh)
+    if not argv or argv[0].startswith("-"):
+        argv = ["clean"] + argv
+    args = ap.parse_args(argv)
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        print("\nInterrupted. Nothing further done.")
+        sys.exit(130)
