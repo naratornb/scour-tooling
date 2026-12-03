@@ -1,0 +1,10 @@
+{
+  "name": "scour",
+  "description": "Reclaim disk space left behind by AI agents on macOS. Checklist with risk levels, your selection, a review, one confirmation, then quarantine with a 14-day restore window. The /scour skill wraps the standalone scour CLI.",
+  "version": "0.1.0",
+  "author": { "name": "naratornb", "url": "https://github.com/naratornb" },
+  "repository": "https://github.com/naratornb/scour-tooling",
+  "license": "MIT",
+  "keywords": ["disk-space", "cleanup", "macos", "ai-agents", "claude-code", "codex", "ollama", "maintenance"],
+  "skills": ["./skills/scour"]
+}

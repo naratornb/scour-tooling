@@ -1,0 +1,20 @@
+{
+  "name": "scour-tooling",
+  "id": "scour-tooling",
+  "owner": { "name": "naratornb" },
+  "metadata": {
+    "description": "Scour: auditable, restorable cleaner for AI-agent residues on macOS",
+    "version": "0.1.0"
+  },
+  "plugins": [
+    {
+      "name": "scour",
+      "source": "./",
+      "description": "Reclaim disk space left behind by AI agents. Checklist with risk levels, selection, review, one confirmation, quarantine with a 14-day restore window.",
+      "version": "0.1.0",
+      "author": { "name": "naratornb" },
+      "keywords": ["disk-space", "cleanup", "macos", "ai-agents"],
+      "category": "productivity"
+    }
+  ]
+}
