@@ -209,9 +209,19 @@ class Item:
 
 
 def gate_block(item: Item) -> str:
-    g = item.gate
+    """First reason the item is blocked right now, or ''. Several gates may be joined with |."""
+    for g in item.gate.split("|"):
+        reason = _one_gate(g.strip(), item)
+        if reason:
+            return reason
+    return ""
+
+
+def _one_gate(g: str, item: Item) -> str:
     if g.startswith("app:"):
         return "quit %s first" % g[4:] if app_running(g[4:]) else ""
+    if g.startswith("proc:"):
+        return "quit running %s process(es) first" % g[5:] if run_out(["pgrep", "-x", g[5:]]).strip() else ""
     if g == "not-current-session":
         try:
             if dt.datetime.now().timestamp() - os.stat(item.path).st_mtime < SCRATCHPAD_RECENT_SECONDS:

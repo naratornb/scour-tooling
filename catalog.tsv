@@ -2,18 +2,18 @@
 # id	tool	path_glob	kind	risk	gate	brief	added
 # kind: trash (move to quarantine) | info (list only, never acted on). Rows whose path_glob starts with provider: are expanded by code (may yield cmd items).
 # risk: none (rebuilt automatically) | low (re-download or minor state) | medium (some history, state or logins lost) | high (your work, transcripts, credentials)
-# gate: - | app:<AppName> (blocked while /Applications/<AppName>.app runs) | job-done | not-current-session | fda | docker
+# gate: - | app:<AppName> (blocked while /Applications/<AppName>.app runs) | proc:<name> (blocked while a process with that exact name runs) | several gates may be joined with | | job-done | not-current-session | fda | docker
 claude-code.jobs-tmp	Claude Code	provider:claude-jobs-tmp	trash	medium	job-done	Scratch tmp of a finished background job (repo copies, build output)	2026-12-03 baseline
 claude-code.plugins-marketplaces	Claude Code	~/.claude/plugins/marketplaces	trash	none	-	Cloned plugin marketplace repos; re-fetched on next plugin update	2026-12-03 baseline
 claude-code.plugins-cache	Claude Code	~/.claude/plugins/cache	trash	low	-	Installed plugin copies; reinstalled from installed_plugins.json on next start	2026-12-03 baseline
 claude-code.downloads	Claude Code	~/.claude/downloads	trash	none	-	Old CLI version downloads	2026-12-03 baseline
-claude-code.file-history	Claude Code	~/.claude/file-history	trash	medium	-	File snapshots used by rewind in past sessions	2026-12-03 baseline
-claude-code.shell-snapshots	Claude Code	~/.claude/shell-snapshots	trash	none	-	Shell environment snapshots from past sessions	2026-12-03 baseline
-claude-code.paste-cache	Claude Code	~/.claude/paste-cache	trash	none	-	Cached pasted content from past sessions	2026-12-03 baseline
-claude-code.telemetry	Claude Code	~/.claude/telemetry	trash	none	-	Telemetry spool	2026-12-03 baseline
-claude-code.cache	Claude Code	~/.claude/cache	trash	none	-	Runtime cache	2026-12-03 baseline
-claude-code.session-env	Claude Code	~/.claude/session-env	trash	none	-	Per-session environment files	2026-12-03 baseline
-claude-code.debug	Claude Code	~/.claude/debug	trash	none	-	Debug logs	2026-12-03 baseline
+claude-code.file-history	Claude Code	~/.claude/file-history	trash	medium	proc:claude	File snapshots used by rewind in past sessions	2026-12-03 baseline
+claude-code.shell-snapshots	Claude Code	~/.claude/shell-snapshots	trash	none	proc:claude	Shell environment snapshots from past sessions	2026-12-03 baseline
+claude-code.paste-cache	Claude Code	~/.claude/paste-cache	trash	none	proc:claude	Cached pasted content from past sessions	2026-12-03 baseline
+claude-code.telemetry	Claude Code	~/.claude/telemetry	trash	none	proc:claude	Telemetry spool	2026-12-03 baseline
+claude-code.cache	Claude Code	~/.claude/cache	trash	none	proc:claude	Runtime cache	2026-12-03 baseline
+claude-code.session-env	Claude Code	~/.claude/session-env	trash	none	proc:claude	Per-session environment files	2026-12-03 baseline
+claude-code.debug	Claude Code	~/.claude/debug	trash	none	proc:claude	Debug logs	2026-12-03 baseline
 claude-code.config-backups	Claude Code	~/.claude.json.backup*	trash	low	-	Old backups of the main config file	2026-12-03 baseline
 claude-code.cli-cache	Claude Code	~/Library/Caches/claude-cli-nodejs	trash	none	-	CLI cache	2026-12-03 baseline
 claude-code.scratchpads	Claude Code	/private/tmp/claude-*/*/*	trash	none	not-current-session	Session scratchpad dirs (temporary scripts and outputs)	2026-12-03 baseline
@@ -31,8 +31,8 @@ claude-desktop.updater-cache	Claude desktop	~/Library/Caches/com.anthropic.claud
 claude-desktop.agent-sessions	Claude desktop	~/Library/Application Support/Claude/local-agent-mode-sessions	info	high	-	Agent-mode session workspaces and outputs. Review inside the app before removing anything	2026-12-03 baseline
 codex.sparkle-updates	Codex	~/Library/Caches/com.openai.codex	trash	none	-	Downloaded app updates already applied	2026-12-03 baseline
 codex.app-cache	Codex	~/Library/Caches/Codex	trash	none	-	App cache	2026-12-03 baseline
-codex.cli-cache	Codex	~/.codex/cache	trash	none	-	CLI cache	2026-12-03 baseline
-codex.logs-db	Codex	~/.codex/logs_*.sqlite	trash	none	app:Codex	Log database	2026-12-03 baseline
+codex.cli-cache	Codex	~/.codex/cache	trash	none	proc:codex	CLI cache	2026-12-03 baseline
+codex.logs-db	Codex	~/.codex/logs_*.sqlite	trash	none	app:Codex|proc:codex	Log database	2026-12-03 baseline
 codex.logs	Codex	~/Library/Logs/com.openai.codex	trash	none	-	App logs	2026-12-03 baseline
 codex.crx-cache	Codex	~/Library/Application Support/Codex/component_crx_cache	trash	none	app:Codex	Chromium component cache	2026-12-03 baseline
 codex.wasm-tts	Codex	~/Library/Application Support/Codex/WasmTts	trash	none	app:Codex	Text-to-speech component cache	2026-12-03 baseline

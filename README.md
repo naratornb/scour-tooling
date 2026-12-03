@@ -63,7 +63,7 @@ Whatever the source, you see a proposal table, pick which to apply, and type `YE
 `catalog.tsv` ships with the baseline. Tab-separated: `id, tool, path_glob, kind, risk, gate, brief, added`.
 
 - `kind`: `trash` (offer to quarantine), `info` (list only), `cmd` (code-provided rows that run a command; not restorable).
-- `gate`: `-`, `app:<Name>` (blocked while `/Applications/<Name>.app` runs), `job-done`, `not-current-session`, `fda`, `docker`.
+- `gate`: `-`, `app:<Name>` (blocked while `/Applications/<Name>.app` runs), `proc:<name>` (blocked while a process with that exact name runs, e.g. the `claude` or `codex` CLI), `job-done`, `not-current-session`, `fda`, `docker`. Join several with `|`.
 - Rows whose `path_glob` is `provider:<name>` are expanded by code: finished Claude Code job scratch, old transcripts, Orca worktrees with their git status, Ollama models, Docker reclaimable space.
 
 ## Use it from agents
