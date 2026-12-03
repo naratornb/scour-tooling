@@ -108,4 +108,42 @@ grep -q "catalog-add" "$SCOUR_HOME/audit.log" || fail "catalog change not audite
 "$PY" "$S" --scan-only 2>/dev/null | grep -q "newagent-ai" || fail "new local row not scanned"
 pass "refresh apply: validation, local catalog, ignore, backup, audit, rescan"
 
+# --- config: grace period -------------------------------------------------
+export SCOUR_LAUNCH_AGENTS_DIR="$HOME/LaunchAgents"
+"$PY" "$S" config | grep -q "retention_days 14 (default)" || fail "default retention not 14"
+"$PY" "$S" config retention-days 0 >/dev/null 2>&1 && fail "retention-days 0 accepted"
+"$PY" "$S" config retention-days 3 >/dev/null || fail "config set failed"
+"$PY" "$S" config | grep -q "retention_days 3 (" || fail "retention not read from config file"
+SCOUR_RETENTION_DAYS=30 "$PY" "$S" config | grep -q "retention_days 30 (env" || fail "env override ignored"
+grep -q "config-set" "$SCOUR_HOME/audit.log" || fail "config change not audited"
+pass "config: default 14, set, reject 0, env override, audit"
+
+# --- purge --auto: non-interactive, honours the configured grace period ----
+plant "$HOME/.claude/downloads/a.tgz" 1024
+printf 'none\nYES\n' | SCOUR_NO_SCHEDULE=1 "$PY" "$S" >/dev/null 2>&1 || fail "clean (to be old) failed"
+OLD4="$(date -v-4d +%Y%m%d-%H%M)"; mv "$SCOUR_HOME/runs/$(ls -t "$SCOUR_HOME/runs" | head -1)" "$SCOUR_HOME/runs/$OLD4"
+plant "$HOME/.cache/uv/b.bin" 1024
+printf 'none\nYES\n' | SCOUR_NO_SCHEDULE=1 "$PY" "$S" >/dev/null 2>&1 || fail "clean (to be young) failed"
+OLD2="$(date -v-2d +%Y%m%d-%H%M)"; mv "$SCOUR_HOME/runs/$(ls -t "$SCOUR_HOME/runs" | head -1)" "$SCOUR_HOME/runs/$OLD2"
+[ -e "$SCOUR_LAUNCH_AGENTS_DIR/dev.scour.autopurge.plist" ] && fail "plist written despite SCOUR_NO_SCHEDULE"
+"$PY" "$S" purge --auto </dev/null 2>/dev/null | grep -q "purged $OLD4" || fail "auto purge did not purge the 4-day run"
+[ -d "$SCOUR_HOME/runs/$OLD4/files" ] && fail "4-day files survived auto purge"
+[ -d "$SCOUR_HOME/runs/$OLD2/files" ] || fail "2-day run purged inside the grace period"
+grep -q "purged$" "$SCOUR_HOME/runs/$OLD4/manifest.tsv" || fail "auto purge did not mark manifest"
+pass "purge --auto: no prompts, 4-day run purged, 2-day run kept (grace 3)"
+
+# --- schedule: installed by first real clean, status, off -----------------
+plant "$HOME/.claude/downloads/c.tgz" 1024
+printf 'none\nYES\n' | "$PY" "$S" 2>/dev/null | grep -q "Auto-purge scheduled" || fail "first real clean did not schedule auto-purge"
+PL="$SCOUR_LAUNCH_AGENTS_DIR/dev.scour.autopurge.plist"
+[ -f "$PL" ] || fail "plist not written"
+grep -q "<string>purge</string><string>--auto</string>" "$PL" || fail "plist lacks purge --auto"
+grep -q "bin/scour" "$PL" || fail "plist lacks script path"
+grep -q "<key>StartInterval</key><integer>86400</integer>" "$PL" || fail "plist lacks daily interval"
+"$PY" "$S" schedule status | grep -q "auto-purge: installed" || fail "schedule status wrong"
+"$PY" "$S" schedule off >/dev/null; [ -e "$PL" ] && fail "schedule off left plist"
+grep -q "schedule-off" "$SCOUR_HOME/audit.log" || fail "schedule off not audited"
+"$PY" "$S" schedule status | grep -q "not installed" || fail "status after off wrong"
+pass "schedule: auto-installed on first real clean, plist content, status, off"
+
 echo "ALL OK  (fixtures left in $HOME; safe to delete)"

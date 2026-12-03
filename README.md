@@ -33,16 +33,21 @@ scour --scan-only     # checklist only
 scour --web           # also open the checklist as an HTML page with checkboxes
 ```
 
-## Space comes back after 14 days, and you can undo until then
+## Space comes back on its own after the grace period, and you can undo until then
+
+The grace period defaults to 14 days. After your first real cleanup, Scour installs a launchd user agent that runs once a day and at login, deletes runs older than the grace period, writes the same audit lines, and posts a macOS notification saying how much it freed. Nothing younger than the grace period is ever touched by it.
 
 ```
 scour runs                         # every run, age, size held, item statuses
 scour restore <run-id> [ids|all]   # move items back to where they were
-scour purge                        # permanently delete runs older than 14 days, after you type PURGE
+scour config                       # show the grace period and where it comes from
+scour config retention-days 21     # change the grace period (minimum 1 day)
+scour schedule status|on|off       # inspect, install or remove the daily auto-purge
+scour purge                        # purge eligible runs now, after you type PURGE
 scour purge --early                # offer younger runs too; refused unless the disk is under pressure (<10% or <20 GB free)
 ```
 
-Purge never happens on its own. Manifests and checklists survive a purge so the audit trail stays complete.
+Set `SCOUR_NO_SCHEDULE=1` if you never want the agent installed. Manifests and checklists survive a purge so the audit trail stays complete.
 
 ## What Scour will never touch
 

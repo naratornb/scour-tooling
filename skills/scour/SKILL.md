@@ -21,7 +21,9 @@ Run `command -v scour`. If it is missing, use `<repo>/bin/scour` where `<repo>` 
 
 - "what did the last cleanup do" → `scour runs`, then read `~/.scour/runs/<id>/manifest.tsv` and `checklist.txt` if details are asked for.
 - "undo", "bring back X" → `scour restore <run-id> [ids|all]`. Only add `--force` when the user says the newer copy at the original path may be quarantined too.
-- "free the space", "empty quarantine" → `scour purge`. Runs younger than 14 days are refused by design. Do not work around it. Mention `scour purge --early` only if the command itself reports disk pressure.
+- "free the space", "empty quarantine" → `scour purge`. Runs younger than the grace period are refused by design. Do not work around it. Mention `scour purge --early` only if the command itself reports disk pressure.
+- "change the grace period", "keep things longer/shorter" → `scour config retention-days <n>`. "what is the grace period" → `scour config`.
+- "stop deleting automatically", "is auto-purge on" → `scour schedule off` / `scour schedule status`. Auto-purge is installed after the first real cleanup and runs daily; it never touches runs younger than the grace period.
 
 ## /scour refresh (keep the residue list current)
 

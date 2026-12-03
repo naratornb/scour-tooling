@@ -21,7 +21,7 @@ import tempfile
 import urllib.request
 from typing import Dict, List, Optional, Tuple
 
-RETENTION_DAYS = 14
+DEFAULT_RETENTION_DAYS = 14
 DISCOVERY_MIN_KB = 200 * 1024
 REFRESH_MIN_KB = 50 * 1024
 SCRATCHPAD_RECENT_SECONDS = 2 * 3600
@@ -157,6 +157,88 @@ def ask(prompt: str) -> str:
         return input(prompt).strip()
     except EOFError:
         return ""
+
+
+# ---------------------------------------------------------------- config + schedule
+
+CONFIG_FILE = os.path.join(SCOUR_HOME, "config.json")
+LAUNCH_AGENTS_DIR = os.environ.get("SCOUR_LAUNCH_AGENTS_DIR") or os.path.join(HOME, "Library", "LaunchAgents")
+PLIST_LABEL = "dev.scour.autopurge"
+PLIST_PATH = os.path.join(LAUNCH_AGENTS_DIR, PLIST_LABEL + ".plist")
+AUTOPURGE_LOG = os.path.join(SCOUR_HOME, "autopurge.log")
+
+
+def load_config() -> dict:
+    try:
+        return json.load(open(CONFIG_FILE))
+    except Exception:
+        return {}
+
+
+def save_config(cfg: dict) -> None:
+    os.makedirs(SCOUR_HOME, exist_ok=True)
+    with open(CONFIG_FILE, "w") as f:
+        json.dump(cfg, f, indent=1)
+        f.write("\n")
+
+
+def retention_source() -> Tuple[int, str]:
+    env = os.environ.get("SCOUR_RETENTION_DAYS", "")
+    if env.isdigit() and int(env) >= 1:
+        return int(env), "env SCOUR_RETENTION_DAYS"
+    v = load_config().get("retention_days")
+    if isinstance(v, int) and v >= 1:
+        return v, tilde(CONFIG_FILE)
+    return DEFAULT_RETENTION_DAYS, "default"
+
+
+def retention_days() -> int:
+    return retention_source()[0]
+
+
+def schedule_installed() -> bool:
+    return os.path.exists(PLIST_PATH)
+
+
+def launchctl(*args: str) -> str:
+    if os.environ.get("SCOUR_LAUNCH_AGENTS_DIR"):
+        return ""  # tests redirect the plist and must never touch the real launchd
+    return run_out(["launchctl"] + list(args), timeout=20)
+
+
+def schedule_on() -> None:
+    python = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
+    esc = lambda s: html.escape(s, quote=False)
+    plist = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>%s</string>
+  <key>ProgramArguments</key><array><string>%s</string><string>%s</string><string>purge</string><string>--auto</string></array>
+  <key>StartInterval</key><integer>86400</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>%s</string>
+  <key>StandardErrorPath</key><string>%s</string>
+</dict></plist>
+""" % (PLIST_LABEL, esc(python), esc(os.path.realpath(__file__)), esc(AUTOPURGE_LOG), esc(AUTOPURGE_LOG))
+    os.makedirs(LAUNCH_AGENTS_DIR, exist_ok=True)
+    os.makedirs(SCOUR_HOME, exist_ok=True)
+    domain = "gui/%d" % os.getuid()
+    launchctl("bootout", domain, PLIST_PATH)
+    with open(PLIST_PATH, "w") as f:
+        f.write(plist)
+    launchctl("bootstrap", domain, PLIST_PATH)
+    audit("schedule", "schedule-on", "-", PLIST_PATH, 0, "ok")
+
+
+def schedule_off() -> None:
+    launchctl("bootout", "gui/%d" % os.getuid(), PLIST_PATH)
+    if os.path.exists(PLIST_PATH):
+        os.remove(PLIST_PATH)
+    audit("schedule", "schedule-off", "-", PLIST_PATH, 0, "ok")
+
+
+def notify(text: str) -> None:
+    run_out(["osascript", "-e", 'display notification "%s" with title "Scour"' % text.replace('"', "'")], timeout=10)
 
 
 # ---------------------------------------------------------------- catalog
@@ -344,7 +426,7 @@ def quarantine_summary() -> Tuple[int, int, int, int]:
             continue
         n += 1
         kb += r["quarantined_kb"]
-        if r["age_days"] >= RETENTION_DAYS:
+        if r["age_days"] >= retention_days():
             old_n += 1
             old_kb += r["quarantined_kb"]
     return n, kb, old_n, old_kb
@@ -372,8 +454,9 @@ def checklist_text(items: List[Item]) -> str:
     out.append("TOTAL found %s; actionable now %s; info-only or blocked %s" % (human(total), human(actionable), human(total - actionable)))
     n, kb, old_n, old_kb = quarantine_summary()
     if n:
-        out.append("Quarantine holds %d run(s) / %s; %d run(s) (%s) past %d days, run `scour purge` to free them"
-                   % (n, human(kb), old_n, human(old_kb), RETENTION_DAYS))
+        state = "auto-purged daily" if schedule_installed() else "waiting for `scour purge` (auto-purge not installed yet)"
+        out.append("Quarantine holds %d run(s) / %s; %d run(s) (%s) past the %d-day grace period, %s"
+                   % (n, human(kb), old_n, human(old_kb), retention_days(), state))
     disc = [i for i in items if i.row_id == "discovery"]
     if disc:
         out.append("%d uncatalogued folder(s) found (last refresh: %s). Run `scour refresh` to classify them." % (len(disc), last_refresh_date()))
@@ -421,7 +504,7 @@ def parse_selection(text: str, items: List[Item]) -> Tuple[Optional[set], str]:
 
 def review_text(chosen: List[Item], run_id: str) -> str:
     out = ["", "REVIEW  run %s" % run_id, "Destination: %s" % tilde(os.path.join(RUNS_DIR, run_id, "files")),
-           "Purge eligible on or after: %s (RETENTION_DAYS=%d)" % ((dt.date.today() + dt.timedelta(days=RETENTION_DAYS)).isoformat(), RETENTION_DAYS), ""]
+           "Freed automatically on or after: %s (grace period %d days)" % ((dt.date.today() + dt.timedelta(days=retention_days())).isoformat(), retention_days()), ""]
     tool = None
     for it in chosen:
         if it.tool != tool:
@@ -552,9 +635,9 @@ def do_clean(chosen: List[Item], run_id: str, checklist: str, selection_note: st
     for s in skipped:
         print("skipped  " + s)
     if not dry:
-        eligible = (dt.date.today() + dt.timedelta(days=RETENTION_DAYS)).isoformat()
+        eligible = (dt.date.today() + dt.timedelta(days=retention_days())).isoformat()
         print("Run folder: %s" % tilde(run_dir))
-        print("This space returns when you run `scour purge` on or after %s. `scour restore %s` undoes it until then." % (eligible, run_id))
+        print("This space is freed automatically on or after %s. `scour restore %s` undoes it until then." % (eligible, run_id))
 
 
 def cmd_clean(args: argparse.Namespace) -> int:
@@ -605,6 +688,10 @@ def cmd_clean(args: argparse.Namespace) -> int:
                 chosen = [i for i in chosen if i.kind != "cmd"]
                 print("Irreversible commands dropped.")
         do_clean(chosen, run_id, text, note, args.dry_run)
+        if not args.dry_run and not schedule_installed() and not os.environ.get("SCOUR_NO_SCHEDULE"):
+            schedule_on()
+            print("Auto-purge scheduled: runs older than %d days are deleted daily without asking. "
+                  "`scour schedule off` disables it, `scour config retention-days <n>` changes the grace period." % retention_days())
         return 0
 
 
@@ -642,7 +729,7 @@ def cmd_runs(_args: argparse.Namespace) -> int:
     print("%-14s %5s  %9s  %s" % ("run", "age", "held", "items"))
     for r in runs:
         st = ", ".join("%d %s" % (v, k) for k, v in sorted(r["statuses"].items()))
-        flag = "  purge-eligible" if r["age_days"] >= RETENTION_DAYS and r["quarantined_kb"] else ""
+        flag = "  purge-eligible" if r["age_days"] >= retention_days() and r["quarantined_kb"] else ""
         print("%-14s %4dd  %9s  %s%s" % (r["id"], r["age_days"], human(r["quarantined_kb"]), st, flag))
     return 0
 
@@ -701,29 +788,39 @@ def cmd_purge(args: argparse.Namespace) -> int:
     pressure, desc = disk_pressure()
     if args.early:
         if not pressure:
-            print("Disk is not under pressure (%s). Early purge refused; wait for the %d-day retention or free space another way." % (desc, RETENTION_DAYS))
+            print("Disk is not under pressure (%s). Early purge refused; wait for the %d-day retention or free space another way." % (desc, retention_days()))
             return 1
-        print("Disk pressure detected (%s). Runs younger than %d days are offered too." % (desc, RETENTION_DAYS))
+        print("Disk pressure detected (%s). Runs younger than %d days are offered too." % (desc, retention_days()))
         eligible = runs
     else:
-        eligible = [r for r in runs if r["age_days"] >= RETENTION_DAYS]
+        eligible = [r for r in runs if r["age_days"] >= retention_days()]
         if pressure:
             print("Note: disk is under pressure (%s). `scour purge --early` can offer younger runs." % desc)
-    if not eligible:
-        print("Nothing eligible for purge. %d run(s) still inside the %d-day retention." % (len(runs), RETENTION_DAYS))
-        return 0
-    print("%-14s %5s  %9s" % ("run", "age", "held"))
-    for r in eligible:
-        print("%-14s %4dd  %9s" % (r["id"], r["age_days"], human(r["quarantined_kb"])))
-    pick = ask("Run ids to purge (space separated) or all > ")
-    chosen = eligible if pick.strip() == "all" else [r for r in eligible if r["id"] in pick.split()]
-    if not chosen:
-        print("Nothing done.")
-        return 0
-    total = sum(r["quarantined_kb"] for r in chosen)
-    if ask("Type PURGE to permanently delete %d run(s), %s. This cannot be undone > " % (len(chosen), human(total))) != "PURGE":
-        print("Cancelled. Nothing done.")
-        return 0
+    if args.auto:
+        if args.early:
+            print("--auto never purges inside the grace period; drop --early.")
+            return 2
+        chosen = eligible
+        if not chosen:
+            print("%s auto-purge: nothing past the %d-day grace period." % (dt.datetime.now().isoformat(timespec="minutes"), retention_days()))
+            return 0
+        total = sum(r["quarantined_kb"] for r in chosen)
+    else:
+        if not eligible:
+            print("Nothing eligible for purge. %d run(s) still inside the %d-day grace period." % (len(runs), retention_days()))
+            return 0
+        print("%-14s %5s  %9s" % ("run", "age", "held"))
+        for r in eligible:
+            print("%-14s %4dd  %9s" % (r["id"], r["age_days"], human(r["quarantined_kb"])))
+        pick = ask("Run ids to purge (space separated) or all > ")
+        chosen = eligible if pick.strip() == "all" else [r for r in eligible if r["id"] in pick.split()]
+        if not chosen:
+            print("Nothing done.")
+            return 0
+        total = sum(r["quarantined_kb"] for r in chosen)
+        if ask("Type PURGE to permanently delete %d run(s), %s. This cannot be undone > " % (len(chosen), human(total))) != "PURGE":
+            print("Cancelled. Nothing done.")
+            return 0
     for r in chosen:
         shutil.rmtree(os.path.join(r["dir"], "files"), ignore_errors=True)
         rows = r["rows"]
@@ -734,6 +831,8 @@ def cmd_purge(args: argparse.Namespace) -> int:
         audit(r["id"], "purge", "-", r["dir"], r["quarantined_kb"], "ok")
         print("purged %s (%s)" % (r["id"], human(r["quarantined_kb"])))
     print("Freed %s. Manifests and checklists kept for the audit trail." % human(total))
+    if args.auto:
+        notify("Freed %s from %d quarantined run(s) past the %d-day grace period" % (human(total), len(chosen), retention_days()))
     return 0
 
 
@@ -986,6 +1085,47 @@ def apply_proposals(raw: List[dict], origin: str) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- config / schedule commands
+
+def cmd_config(args: argparse.Namespace) -> int:
+    if args.key is None:
+        v, src = retention_source()
+        print("retention_days %d (%s)" % (v, src))
+        print("auto-purge: %s" % ("installed (%s)" % tilde(PLIST_PATH) if schedule_installed() else "not installed"))
+        return 0
+    if args.key != "retention-days":
+        print("Unknown setting '%s'. Known settings: retention-days" % args.key)
+        return 2
+    if args.value is None or not args.value.isdigit() or int(args.value) < 1:
+        print("retention-days needs a whole number of days, at least 1.")
+        return 2
+    cfg = load_config()
+    cfg["retention_days"] = int(args.value)
+    save_config(cfg)
+    audit("config", "config-set", "retention_days", str(cfg["retention_days"]), 0, "ok")
+    print("retention_days set to %d. Quarantined runs are deleted automatically once they are %d days old%s."
+          % (cfg["retention_days"], cfg["retention_days"], "" if schedule_installed() else " (after the auto-purge schedule is installed by your first cleanup or `scour schedule on`)"))
+    return 0
+
+
+def cmd_schedule(args: argparse.Namespace) -> int:
+    if args.action == "status":
+        if not schedule_installed():
+            print("auto-purge: not installed. It is installed by the first real cleanup, or run `scour schedule on`.")
+            return 0
+        loaded = bool(launchctl("print", "gui/%d/%s" % (os.getuid(), PLIST_LABEL)).strip()) or bool(os.environ.get("SCOUR_LAUNCH_AGENTS_DIR"))
+        print("auto-purge: installed (%s), launchd job %s. Grace period %d days. Log: %s"
+              % (tilde(PLIST_PATH), "loaded" if loaded else "NOT loaded, run `scour schedule on` again", retention_days(), tilde(AUTOPURGE_LOG)))
+        return 0
+    if args.action == "on":
+        schedule_on()
+        print("auto-purge: installed. Runs older than %d days are deleted daily and at login, with a notification. `scour schedule off` removes it." % retention_days())
+        return 0
+    schedule_off()
+    print("auto-purge: removed. Space now returns only when you run `scour purge`.")
+    return 0
+
+
 # ---------------------------------------------------------------- main
 
 def main(argv: List[str]) -> int:
@@ -1002,14 +1142,22 @@ def main(argv: List[str]) -> int:
     r.add_argument("ids", nargs="?", default="all", help="comma separated item ids, or all")
     r.add_argument("--force", action="store_true", help="if the original path exists again, quarantine that first")
     r.set_defaults(fn=cmd_restore)
-    p = sub.add_parser("purge", help="permanently delete runs past the %d-day retention" % RETENTION_DAYS)
+    p = sub.add_parser("purge", help="permanently delete runs past the %d-day retention" % retention_days())
     p.add_argument("--early", action="store_true", help="offer younger runs too; allowed only under disk pressure")
+    p.add_argument("--auto", action="store_true", help="no prompts: purge every run past the grace period (what the launchd schedule runs)")
     p.set_defaults(fn=cmd_purge)
     f = sub.add_parser("refresh", help="find uncatalogued folders; optionally classify them with a local Ollama model")
     f.add_argument("--classify", default="none", help="none | ollama | ollama:<model>")
     f.add_argument("--apply", help="JSON file of proposals (from an agent) to review and apply")
     f.add_argument("--origin", help="who produced the proposals, e.g. claude, codex, antigravity")
     f.set_defaults(fn=cmd_refresh)
+    cf = sub.add_parser("config", help="show settings, or set one: config retention-days <n>")
+    cf.add_argument("key", nargs="?")
+    cf.add_argument("value", nargs="?")
+    cf.set_defaults(fn=cmd_config)
+    sc = sub.add_parser("schedule", help="daily auto-purge of runs past the grace period: status | on | off")
+    sc.add_argument("action", choices=["status", "on", "off"])
+    sc.set_defaults(fn=cmd_schedule)
     if not argv or argv[0].startswith("-"):
         argv = ["clean"] + argv
     args = ap.parse_args(argv)
