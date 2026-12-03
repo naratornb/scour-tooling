@@ -64,6 +64,7 @@ Whatever the source, you see a proposal table, pick which to apply, and type `YE
 
 - `kind`: `trash` (offer to quarantine), `info` (list only), `cmd` (code-provided rows that run a command; not restorable).
 - `gate`: `-`, `app:<Name>` (blocked while `/Applications/<Name>.app` runs), `proc:<name>` (blocked while a process with that exact name runs, e.g. the `claude` or `codex` CLI), `job-done`, `not-current-session`, `fda`, `docker`. Join several with `|`.
+- `SCOUR_CATALOG=<file>` replaces the shipped catalog (the test uses this to stay inside a throwaway home); `SCOUR_HOME=<dir>` relocates `~/.scour`.
 - Rows whose `path_glob` is `provider:<name>` are expanded by code: finished Claude Code job scratch, old transcripts, Orca worktrees with their git status, Ollama models, Docker reclaimable space.
 
 ## Use it from agents

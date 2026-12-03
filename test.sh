@@ -6,6 +6,9 @@ export HOME="$(mktemp -d /tmp/scour-test-XXXX)"
 export SCOUR_HOME="$HOME/.scour"
 S="$REPO/bin/scour"
 PY="${PYTHON:-python3}"
+# The shipped catalog has one row outside $HOME (/private/tmp/claude-*). Test with a copy that only touches the fake home.
+export SCOUR_CATALOG="$HOME/catalog.tsv"
+grep -v '^claude-code\.scratchpads' "$REPO/catalog.tsv" > "$SCOUR_CATALOG"
 fail() { echo "FAIL: $*"; exit 1; }
 pass() { echo "ok   $*"; }
 plant() { mkdir -p "$(dirname "$1")"; dd if=/dev/zero of="$1" bs=1024 count="${2:-1024}" status=none; }
