@@ -1129,12 +1129,25 @@ def cmd_schedule(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------- main
 
 def main(argv: List[str]) -> int:
-    ap = argparse.ArgumentParser(prog="scour", description="Auditable, restorable cleaner for AI-agent residues on macOS.")
-    sub = ap.add_subparsers(dest="cmd")
-    c = sub.add_parser("clean", help="scan, checklist, select, review, confirm, quarantine (default)")
-    c.add_argument("--dry-run", action="store_true")
+    epilog = """quick reference:
+  scour                         checklist -> select -> review -> type YES -> quarantine (same as `scour clean`)
+  scour --dry-run               print the moves, change nothing
+  scour --scan-only             print the checklist and stop
+  scour runs                    list quarantine runs, age, size held
+  scour restore <run-id> [ids]  move quarantined items back
+  scour purge [--early|--auto]  delete runs past the grace period (auto-purge runs this daily)
+  scour config [retention-days <n>]   show or set the grace period (default 14 days)
+  scour schedule status|on|off  manage the daily auto-purge
+  scour refresh [--classify ollama]   find folders the catalog does not know yet
+
+`scour <command> -h` shows a command's options. State lives in ~/.scour."""
+    ap = argparse.ArgumentParser(prog="scour", description="Auditable, restorable cleaner for AI-agent residues on macOS.",
+                                 epilog=epilog, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", title="commands")
+    c = sub.add_parser("clean", help="scan, checklist, select, review, confirm, quarantine (default when no command is given)")
+    c.add_argument("--dry-run", action="store_true", help="print the moves, change nothing")
     c.add_argument("--web", action="store_true", help="also open the checklist as an HTML page")
-    c.add_argument("--scan-only", action="store_true")
+    c.add_argument("--scan-only", action="store_true", help="print the checklist and stop")
     c.set_defaults(fn=cmd_clean)
     sub.add_parser("runs", help="list quarantine runs").set_defaults(fn=cmd_runs)
     r = sub.add_parser("restore", help="move quarantined items back")
@@ -1158,7 +1171,7 @@ def main(argv: List[str]) -> int:
     sc = sub.add_parser("schedule", help="daily auto-purge of runs past the grace period: status | on | off")
     sc.add_argument("action", choices=["status", "on", "off"])
     sc.set_defaults(fn=cmd_schedule)
-    if not argv or argv[0].startswith("-"):
+    if not argv or (argv[0].startswith("-") and argv[0] not in ("-h", "--help")):
         argv = ["clean"] + argv
     args = ap.parse_args(argv)
     return args.fn(args)

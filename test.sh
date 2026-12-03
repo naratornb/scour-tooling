@@ -23,6 +23,12 @@ plant "$HOME/.claude/skills/mine/SKILL.md" 1                       # hard exclus
 ln -s "$HOME/.claude/skills" "$HOME/.claude/telemetry"              # symlink planted at a catalog path
 plant "$HOME/.cache/uv/archive/a.bin" 1024                         # risk none
 
+# --- help lists every command ----------------------------------------------
+H="$("$PY" "$S" -h)"
+for c in clean runs restore purge refresh config schedule; do echo "$H" | grep -q "scour $c\|^  $c\|{.*$c.*}" || fail "scour -h does not mention '$c'"; done
+"$PY" "$S" --help | grep -q "quick reference" || fail "scour --help lacks the quick reference"
+pass "help: all 7 commands listed"
+
 # --- scan ---------------------------------------------------------------
 OUT="$("$PY" "$S" --scan-only 2>/dev/null)"
 echo "$OUT" | grep -q "jobs/done1/tmp" || fail "done job tmp not listed"
