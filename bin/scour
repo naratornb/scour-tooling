@@ -295,7 +295,9 @@ def scan(catalog: List[Row]) -> List[Item]:
     covered: List[str] = []
     for r in catalog:
         if r.path_glob.startswith("provider:"):
-            items.extend(expand_provider(r))
+            provided = expand_provider(r)
+            covered.extend(it.path for it in provided if not it.cmd)
+            items.extend(provided)
             continue
         for p in sorted(glob.glob(xp(r.path_glob))):
             covered.append(p)
